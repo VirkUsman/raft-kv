@@ -1,23 +1,45 @@
 package raft
 
 import (
-	"bufio"
 	"encoding/binary"
+	"errors"
 	"fmt"
+	"hash/crc32"
 	"io"
 	"os"
 	"path/filepath"
 )
 
 // FileStorage keeps state in one append-only log file. Every record is
-// length-prefixed, and a torn record at the end is dropped on load, so a
-// crash in the middle of a write loses at most that one write. Taking a
-// snapshot rewrites the file through a temp file and a rename.
+// length-prefixed and ends in a CRC32C of the whole record. On load, a bad
+// record at the very end of the file is a torn write and is dropped, so a
+// crash in the middle of a write loses at most that one write. A bad record
+// with more data after it is corruption, and OpenFileStorage refuses the file
+// with ErrCorrupt rather than silently dropping acknowledged state. Taking a
+// snapshot rewrites the file through a temp file, a rename and a directory
+// sync.
 type FileStorage struct {
 	dir  string
 	f    *os.File
 	sync bool
 	p    Persisted // mirror of what is on disk, used for compaction
+}
+
+// ErrCorrupt means a record in the middle of the file failed its checksum or
+// could not be decoded. The node must not start from such a file.
+var ErrCorrupt = errors.New("raft: wal corrupt")
+
+var castagnoli = crc32.MakeTable(crc32.Castagnoli)
+
+// syncDir makes a create or rename in dir durable. It is a variable so a test
+// can see that it runs.
+var syncDir = func(dir string) error {
+	d, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	defer d.Close()
+	return d.Sync()
 }
 
 const (
@@ -38,12 +60,26 @@ func OpenFileStorage(dir string, sync bool) (*FileStorage, error) {
 	if err != nil {
 		return nil, err
 	}
+	_, statErr := os.Stat(path)
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o644)
 	if err != nil {
 		return nil, err
 	}
 	if err := f.Truncate(good); err != nil {
+		f.Close()
 		return nil, err
+	}
+	if sync {
+		if err := f.Sync(); err != nil {
+			f.Close()
+			return nil, err
+		}
+		if os.IsNotExist(statErr) {
+			if err := syncDir(dir); err != nil {
+				f.Close()
+				return nil, err
+			}
+		}
 	}
 	if _, err := f.Seek(good, io.SeekStart); err != nil {
 		return nil, err
@@ -148,35 +184,43 @@ func (fs *FileStorage) apply(typ byte, payload []byte) error {
 }
 
 // replay reads path into fs.p and returns the length of the valid prefix.
+// The whole file is read first, so a corrupted length field is checked
+// against the bytes that are really there instead of driving an allocation.
 func (fs *FileStorage) replay(path string) (int64, error) {
-	f, err := os.Open(path)
+	b, err := os.ReadFile(path)
 	if os.IsNotExist(err) {
 		return 0, nil
 	}
 	if err != nil {
 		return 0, err
 	}
-	defer f.Close()
-	br := bufio.NewReader(f)
 	var good int64
-	for {
-		typ, err := br.ReadByte()
-		if err != nil {
-			return good, nil
+	for len(b) > 0 {
+		typ := b[0]
+		n, k := binary.Uvarint(b[1:])
+		if k <= 0 {
+			return good, nil // torn inside the header
 		}
-		n, err := binary.ReadUvarint(br)
-		if err != nil || n > 1<<30 {
-			return good, nil
+		hdr := 1 + k
+		if n > uint64(len(b)-hdr) || uint64(len(b)-hdr)-n < 4 {
+			return good, nil // record runs past the end of the file
 		}
-		payload := make([]byte, n)
-		if _, err := io.ReadFull(br, payload); err != nil {
-			return good, nil // torn tail
+		end := hdr + int(n)
+		rec := b[:end+4]
+		ok := crc32.Checksum(rec[:end], castagnoli) == binary.LittleEndian.Uint32(rec[end:])
+		if ok {
+			ok = fs.apply(typ, rec[hdr:end]) == nil
 		}
-		if err := fs.apply(typ, payload); err != nil {
-			return good, nil
+		if !ok {
+			if len(rec) == len(b) {
+				return good, nil // the last record is torn
+			}
+			return 0, fmt.Errorf("%w: bad record at offset %d of %s", ErrCorrupt, good, path)
 		}
-		good += 1 + int64(uvarintLen(n)) + int64(n)
+		good += int64(len(rec))
+		b = b[len(rec):]
 	}
+	return good, nil
 }
 
 func uvarintLen(v uint64) int {
@@ -187,7 +231,8 @@ func uvarintLen(v uint64) int {
 func frame(typ byte, payload []byte) []byte {
 	out := []byte{typ}
 	out = binary.AppendUvarint(out, uint64(len(payload)))
-	return append(out, payload...)
+	out = append(out, payload...)
+	return binary.LittleEndian.AppendUint32(out, crc32.Checksum(out, castagnoli))
 }
 
 func (fs *FileStorage) write(rec []byte) {
@@ -243,10 +288,20 @@ func (fs *FileStorage) SaveSnapshot(index, term int, data []byte, tail []Entry) 
 			panic(fmt.Sprintf("raft: wal compact: %v", err))
 		}
 	}
-	f.Close()
+	if err := f.Close(); err != nil {
+		panic(fmt.Sprintf("raft: wal compact: %v", err))
+	}
 	path := filepath.Join(fs.dir, "raft.wal")
 	if err := os.Rename(tmp, path); err != nil {
 		panic(fmt.Sprintf("raft: wal compact: %v", err))
+	}
+	// Without this the rename can be lost on power failure while later
+	// appends already went to the new file, which would undo acknowledged
+	// writes.
+	if fs.sync {
+		if err := syncDir(fs.dir); err != nil {
+			panic(fmt.Sprintf("raft: wal compact: %v", err))
+		}
 	}
 	fs.f.Close()
 	nf, err := os.OpenFile(path, os.O_RDWR|os.O_APPEND, 0o644)
