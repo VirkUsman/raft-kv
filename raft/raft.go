@@ -129,6 +129,7 @@ func (rf *Raft) Start(cmd []byte) (index, term int, isLeader bool) {
 		return 0, 0, false
 	}
 	index = rf.appendLocal(cmd)
+	rf.advanceCommit() // a one-node cluster commits on its own
 	rf.broadcast()
 	return index, rf.currentTerm, true
 }
