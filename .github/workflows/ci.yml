@@ -1,0 +1,22 @@
+name: ci
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: stable
+      - name: vet
+        run: go vet ./...
+      - name: format
+        run: test -z "$(gofmt -l .)"
+      - name: tests with the race detector, three runs
+        run: go test -race -count=3 -timeout 15m ./...
+      - name: benchmarks compile and run once
+        run: go test -run xxx -bench . -benchtime=200x ./...
